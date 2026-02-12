@@ -25,7 +25,6 @@ class AuthController
             return;
         }
 
-        // Enforce strong password
         if (!preg_match('/^(?=.*[A-Z])(?=.*[\W_]).{8,}$/', $data->password)) {
             Response::send(false, "Password must be at least 8 chars, contain 1 Uppercase & 1 Special Character", [], 400);
             return;
@@ -62,11 +61,10 @@ class AuthController
             return;
         }
 
-        // Track login stats
         $this->userModel->updateLoginStats($user['id']);
 
-        // Generate Access Token (JWT)
-        $jwtExpiry = time() + ($_ENV['JWT_ACCESS_LIFETIME'] ?? 30);
+        // 1. Generate Access Token
+        $jwtExpiry = time() + (int) ($_ENV['JWT_ACCESS_LIFETIME'] ?? 30);
         $payload = [
             'user_id' => $user['id'],
             'email' => $user['email'],
@@ -75,18 +73,32 @@ class AuthController
         ];
         $accessToken = JWT::encode($payload, $_ENV['JWT_SECRET']);
 
-        // Generate Refresh Token
-        $refreshData = RefreshToken::generate();
-
+        // 2. Generate Refresh Token
+        $refreshData = RefreshToken::generate(); // Contains 'token' (RAW) and 'expiry'
         $userAgent = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown';
 
-        // Store Refresh Token
+        // 3. Store in DB (Model will HASH it automatically)
         $this->userModel->storeRefreshToken($user['id'], $refreshData['token'], $refreshData['expiry'], $userAgent);
 
+        // 4. Calculate Cookie Lifetime from ENV
+        $cookieLifetime = (int) $_ENV['REFRESH_TOKEN_LIFETIME'] ?? 600;
+
+        // 5. Set Cookie with RAW Token and Env-based Lifetime
+        setcookie(
+            'refresh_token',
+            $refreshData['token'], // RAW TOKEN (The Key)
+            time() + $cookieLifetime,
+            '/',
+            '',
+            false,
+            true
+        );
+
+        // 6. Response with RAW Token and Expiry
         Response::send(true, "Login successful", [
             'access_token' => $accessToken,
             'access_token_expires_at' => date('Y-m-d H:i:s', $jwtExpiry),
-            'refresh_token' => $refreshData['token'],
+            'refresh_token' => $refreshData['token'], // RAW TOKEN
             'refresh_token_expires_at' => $refreshData['expiry'],
             'user' => [
                 'id' => $user['id'],
@@ -99,31 +111,33 @@ class AuthController
     // POST /api/refresh
     public function refresh()
     {
+        // 1. READ FROM JSON BODY (Not Cookie)
         $data = json_decode(file_get_contents("php://input"));
 
         if (!isset($data->refresh_token)) {
-            Response::send(false, "Refresh Token is missing", [], 400);
+            Response::send(false, "Refresh Token is missing from Request Body", [], 400);
             return;
         }
 
         $incomingToken = $data->refresh_token;
 
-        // Verify validity and expiry
+        // 2. Verify validity
         $tokenRow = $this->userModel->verifyRefreshToken($incomingToken);
 
         if (!$tokenRow) {
+            // Clear bad cookie
+            setcookie('refresh_token', '', time() - 3600, '/');
             Response::send(false, "Invalid or Expired Refresh Token. Please Login again.", [], 401);
             return;
         }
 
-        // Delete Old
+        // 3. Delete Old
         $this->userModel->deleteRefreshToken($incomingToken);
 
-        // Get User        
+        // 4. Get User & Generate New Tokens
         $user = $this->userModel->getUserById($tokenRow['user_id']);
 
-        // Generate New Access Token (JWT)
-        $jwtExpiry = time() + ($_ENV['JWT_ACCESS_LIFETIME'] ?? 30);
+        $jwtExpiry = time() + (int) ($_ENV['JWT_ACCESS_LIFETIME'] ?? 30);
         $payload = [
             'user_id' => $user['id'],
             'email' => $user['email'],
@@ -132,12 +146,21 @@ class AuthController
         ];
         $newAccessToken = JWT::encode($payload, $_ENV['JWT_SECRET']);
 
-        // Generate New Refresh Token
         $newRefreshData = RefreshToken::generate();
         $newUserAgent = $_SERVER['HTTP_USER_AGENT'] ?? 'Unknown';
 
-        // Store New Refresh Token
         $this->userModel->storeRefreshToken($user['id'], $newRefreshData['token'], $newRefreshData['expiry'], $newUserAgent);
+
+        // 5. SET NEW COOKIE (Fixed Variable Name)
+        setcookie(
+            'refresh_token',
+            $newRefreshData['token'],
+            time() + (int) ($_ENV['REFRESH_TOKEN_LIFETIME'] ?? 600),
+            '/',
+            '',
+            false,
+            true
+        );
 
         Response::send(true, "Token Refreshed", [
             'access_token' => $newAccessToken,
@@ -150,45 +173,31 @@ class AuthController
     // GET /api/user/status
     public function status()
     {
-        // Extract & Validate Header
-        $headers = getallheaders();
-        $authHeader = $headers['Authorization'] ?? '';
-        if (!preg_match('/Bearer\s(\S+)/', $authHeader, $matches)) {
-            Response::send(false, "Token not provided", [], 401);
+
+        //Security Check (Validate Token & Auto-Refresh)
+        AuthMiddleware::handle();
+
+        // Middleware stores the valid user data in $_REQUEST['user']
+        if (!isset($_REQUEST['user'])) {
+            Response::send(false, "Unauthorized", [], 401);
             return;
         }
 
-        // Validate JWT Signature & Expiry
-        $decoded = JWT::validate($matches[1], $_ENV['JWT_SECRET']);
-        if (!$decoded) {
-            Response::send(false, "Invalid Token or Session Expired", [], 401);
-            return;
-        }
+        $userId = $_REQUEST['user']['user_id'];
 
-        // Fetch User & Session Data
-        $userId = $decoded['user_id'];
+        // Fetch fresh data from DB
         $user = $this->userModel->getUserById($userId);
         $tokenInfo = $this->userModel->getTokenByUserId($userId);
 
-        // Calculate Session Duration
+        // Calc time left
         $expiryDate = new DateTime($tokenInfo['expires_at']);
         $now = new DateTime();
-
-        if ($now > $expiryDate) {
-            $timeLeft = "Expired";
-        } else {
-            $diff = $now->diff($expiryDate);
-            $timeLeft = $diff->format('%a days, %h hours, %i minutes, %s seconds');
-        }
+        $timeLeft = ($now > $expiryDate) ? "Expired" : $now->diff($expiryDate)->format('%a days, %h hours, %i minutes, %s seconds');
 
         Response::send(true, "User Status", [
             "status" => "Active",
             "username" => $user['name'],
             "email" => $user['email'],
-            "login_count" => $user['login_count'],
-            "last_login" => $user['last_login_at'],
-            "last_used_device" => $tokenInfo['user_agent'],
-            "session_expires_at" => $tokenInfo['expires_at'],
             "session_time_left" => $timeLeft
         ]);
     }

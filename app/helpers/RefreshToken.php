@@ -10,7 +10,7 @@ class RefreshToken
 
         // 2. Calculate Expiry
         // Default to 7 days (604800 seconds) if not set in .env
-        $lifetime = $_ENV['REFRESH_TOKEN_LIFETIME'] ?? 604800;
+        $lifetime = (int)$_ENV['REFRESH_TOKEN_LIFETIME'] ?? 600;
         $expiry = date('Y-m-d H:i:s', time() + $lifetime);
 
         return [

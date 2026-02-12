@@ -9,20 +9,22 @@ class User
         $this->conn = $db;
     }
 
-    // 1. Create New User
+    // 1. Create User (Register)
     public function create($name, $email, $password)
     {
         $query = "INSERT INTO " . $this->table . " (name, email, password) VALUES (?, ?, ?)";
         $stmt = $this->conn->prepare($query);
 
+        // Sanitize inputs
         $name = htmlspecialchars(strip_tags($name));
         $email = htmlspecialchars(strip_tags($email));
+
         $stmt->bind_param("sss", $name, $email, $password);
 
         return $stmt->execute();
     }
 
-    // 2. Check if Email Exists
+    // 2. Check Email Availability
     public function emailExists($email)
     {
         $query = "SELECT id FROM " . $this->table . " WHERE email = ? LIMIT 1";
@@ -33,7 +35,7 @@ class User
         return $stmt->num_rows > 0;
     }
 
-    // 3. Get User by Email (For Login)
+    // 3. Get User by Email (Login)
     public function getUserByEmail($email)
     {
         $query = "SELECT id, name, email, password FROM " . $this->table . " WHERE email = ? LIMIT 1";
@@ -46,7 +48,7 @@ class User
         return null;
     }
 
-    // 4. Get User By ID (For Profile/Status)
+    // 4. Get User by ID (Profile/Status)
     public function getUserById($id)
     {
         $query = "SELECT * FROM " . $this->table . " WHERE id = ? LIMIT 1";
@@ -59,57 +61,57 @@ class User
         return null;
     }
 
-    // 5. Store Refresh Token (Update if exists, Insert if new)
-    public function storeRefreshToken($userId, $token, $expiresAt, $userAgent)
+    // REFRESH TOKEN MANAGEMENT
+
+    // 5. Hash & Store Token (Upsert: Update if exists, Insert if new)
+    public function storeRefreshToken($userId, $rawToken, $expiry, $userAgent = 'Unknown')
     {
-        // Check if user already has a token
-        $checkQuery = "SELECT id FROM refresh_tokens WHERE user_id = ? LIMIT 1";
-        $checkStmt = $this->conn->prepare($checkQuery);
-        $checkStmt->bind_param("i", $userId);
-        $checkStmt->execute();
-        $checkStmt->store_result();
+        $tokenHash = hash('sha256', $rawToken); // Security: Store hash, not raw token
 
-        $exists = $checkStmt->num_rows > 0;
-        $checkStmt->close();
+        $query = "INSERT INTO refresh_tokens (user_id, token_hash, expires_at, user_agent) 
+                  VALUES (?, ?, ?, ?)
+                  ON DUPLICATE KEY UPDATE 
+                  token_hash = VALUES(token_hash), 
+                  expires_at = VALUES(expires_at), 
+                  user_agent = VALUES(user_agent)";
 
-        if ($exists) {
-            // Update existing session
-            $updateQuery = "UPDATE refresh_tokens SET token_hash = ?, expires_at = ?, user_agent = ? WHERE user_id = ?";
-            $stmt = $this->conn->prepare($updateQuery);
-            $stmt->bind_param("sssi", $token, $expiresAt, $userAgent, $userId);
-            return $stmt->execute();
-        } else {
-            // Create new session
-            $insertQuery = "INSERT INTO refresh_tokens (user_id, token_hash, expires_at, user_agent) VALUES (?, ?, ?, ?)";
-            $stmt = $this->conn->prepare($insertQuery);
-            $stmt->bind_param("isss", $userId, $token, $expiresAt, $userAgent);
-            return $stmt->execute();
-        }
+        $stmt = $this->conn->prepare($query);
+        $stmt->bind_param("isss", $userId, $tokenHash, $expiry, $userAgent);
+
+        return $stmt->execute();
     }
 
-    // 6. Verify Refresh Token
-    public function verifyRefreshToken($token)
+    // 6. Verify Token (Hash Input & Check Expiry)
+    public function verifyRefreshToken($incomingRawToken)
     {
-        $query = "SELECT * FROM refresh_tokens WHERE token_hash = ? AND expires_at > NOW() LIMIT 1";
+        $incomingHash = hash('sha256', $incomingRawToken);
+
+        $query = "SELECT * FROM refresh_tokens 
+                  WHERE token_hash = ? 
+                  AND expires_at > NOW() LIMIT 1";
+
         $stmt = $this->conn->prepare($query);
-        $stmt->bind_param("s", $token);
+        $stmt->bind_param("s", $incomingHash);
 
         if ($stmt->execute()) {
             return $stmt->get_result()->fetch_assoc();
         }
-        return false;
+        return null;
     }
 
-    // 7. Delete Refresh Token (For Rotation or Logout)
-    public function deleteRefreshToken($token)
+    // 7. Revoke Token (Hash & Delete)
+    public function deleteRefreshToken($rawToken)
     {
+        $tokenHash = hash('sha256', $rawToken);
+
         $query = "DELETE FROM refresh_tokens WHERE token_hash = ?";
         $stmt = $this->conn->prepare($query);
-        $stmt->bind_param("s", $token);
+        $stmt->bind_param("s", $tokenHash);
+
         return $stmt->execute();
     }
 
-    // 8. Update Login Stats
+    // 8. Update Login Statistics
     public function updateLoginStats($userId)
     {
         $query = "UPDATE " . $this->table . " SET login_count = login_count + 1, last_login_at = NOW() WHERE id = ?";
@@ -118,7 +120,7 @@ class User
         return $stmt->execute();
     }
 
-    // 9. Get Token Details (For Status API)
+    // 9. Get Active Session Info
     public function getTokenByUserId($userId)
     {
         $query = "SELECT user_agent, expires_at FROM refresh_tokens WHERE user_id = ? LIMIT 1";
